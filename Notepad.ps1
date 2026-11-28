@@ -16401,6 +16401,10 @@ class NotepadUi {
     [bool]$ScrollDrag
     [double]$ScrollGrab
     [double]$EditorMaxScrollY
+    [double]$VerticalCaretX
+    [int]$VerticalCaretTabId = -1
+    [int]$VerticalCaretRevision
+    [int]$VerticalCaretPosition
     [double[]]$ScrollTrack
     # The editor's gate: where each line of the active text starts (rebuilt when LineStartsKey changes), each
     # line's layout keyed by its format and text with the keys used this frame, and the lines the last frame drew.
@@ -17513,10 +17517,30 @@ function Edit-TableStructure([NotepadTab]$Tab,[string]$Operation){
     $model.Select($destination,$destination)
 }
 
-function Get-EditorGeometryLayout([string]$Text,[bool]$Formatted){
-    $plain=Get-LineLayout $Text
-    if(!$Formatted){return $plain}
-    return Get-InlineLayout $Text ([NotepadInlineLine]::Map($Text))
+function Get-EditorLineGeometry([int]$Line,[bool]$Formatted,[NotepadTableView]$View=$null){
+    $result=[NotepadGateLine]::new()
+    $result.Line=$Line
+    $result.Start=$ui.LineStarts[$Line]
+    $text=Get-LineText $Line
+    $result.Length=$text.Length
+    if($Formatted){
+        $row=[NotepadTableRow]::Parse($text)
+        if($row -and (!$View -or $Line -lt $View.FirstLine -or $Line -gt $View.LastLine)){
+            $View=Get-TableView $Line $row
+        }
+        if($row -and $View){
+            $result.TableRow=$row
+            $result.TableDivider=$Line -eq $View.FirstLine+1
+            $result.Inline=$row.Project($View.Widths,$View.Alignment,$result.TableDivider)
+        }else{
+            $result.Inline=[NotepadInlineLine]::Map($text)
+        }
+        $result.Layout=Get-InlineLayout $text $result.Inline ($null -ne $result.TableRow)
+    }else{
+        $result.Layout=Get-LineLayout $text
+    }
+    $result.Height=$graphics.Metrics($result.Layout).Height
+    return $result
 }
 
 function Uses-Spelling([NotepadTab]$Tab){
@@ -17556,22 +17580,17 @@ function Paint-Editor {
     $starts=$ui.LineStarts;$lineCount=$starts.Length
     $caretLine=Get-LineIndex $tab.Focus
     if($ui.EnsureCaret){
-        $caretText=Get-LineText $caretLine
-        $caretPosition=$tab.Focus-$starts[$caretLine]
-        $caretLayout=Get-LineLayout $caretText
-        if($formatted){
-            $caretInline=[NotepadInlineLine]::Map($caretText)
-            $caretLayout=Get-InlineLayout $caretText $caretInline
-            $caretPosition=$caretInline.VisibleAtSource[$caretPosition]
-        }
-        $caretAt=$graphics.Caret($caretLayout,[uint32]$caretPosition,$false)
-        $caretLineHeight=$graphics.Metrics($caretLayout).Height
+        $caretGeometry=Get-EditorLineGeometry $caretLine $formatted
+        $caretPosition=$tab.Focus-$caretGeometry.Start
+        if($caretGeometry.Inline){$caretPosition=$caretGeometry.Inline.VisibleAtSource[$caretPosition]}
+        $caretAt=$graphics.Caret($caretGeometry.Layout,[uint32]$caretPosition,$false)
+        $caretLineHeight=$caretGeometry.Height
         # Above the gate: the caret line becomes the top. Below it: the top moves down until the caret line ends
         # inside the gate.
         if($caretLine -lt [int]$tab.ScrollY){$tab.ScrollY=$caretLine}
         else{
             $sum=0.0;$first=$caretLine
-            while($first -ge [int]$tab.ScrollY){$sum+=$graphics.Metrics((Get-EditorGeometryLayout (Get-LineText $first) $formatted)).Height;if($sum -gt $view){break};$first--}
+            while($first -ge [int]$tab.ScrollY){$sum+=(Get-EditorLineGeometry $first $formatted).Height;if($sum -gt $view){break};$first--}
             if($sum -gt $view){$tab.ScrollY=[Math]::Min($caretLine,$first+1)}
         }
         if($settings.wordWrap -and [Math]::Floor($tab.ScrollY) -eq $caretLine){
@@ -17587,16 +17606,16 @@ function Paint-Editor {
     # Find the earliest starting point that still fills the viewport with the end of the document.
     $tailLine=$lineCount-1
     $tailHeight=0.0
-    $lineHeight=$graphics.Metrics((Get-EditorGeometryLayout (Get-LineText $tailLine) $formatted)).Height
+    $lineHeight=(Get-EditorLineGeometry $tailLine $formatted).Height
     while($tailLine -gt 0 -and $tailHeight+$lineHeight -lt $view){
         $tailHeight+=$lineHeight
         $tailLine--
-        $lineHeight=$graphics.Metrics((Get-EditorGeometryLayout (Get-LineText $tailLine) $formatted)).Height
+        $lineHeight=(Get-EditorLineGeometry $tailLine $formatted).Height
     }
     $maxTop=$tailLine+[Math]::Max(0,($tailHeight+$lineHeight-$view)/[Math]::Max(1,$lineHeight))
     $ui.EditorMaxScrollY=$maxTop
     $tab.ScrollY=[Math]::Clamp([double]$tab.ScrollY,0,$maxTop);$top=[int][Math]::Floor($tab.ScrollY)
-    $topLayout=Get-EditorGeometryLayout (Get-LineText $top) $formatted
+    $topLayout=(Get-EditorLineGeometry $top $formatted).Layout
     $topHeight=$graphics.Metrics($topLayout).Height
     $rowHeight=$graphics.Caret($topLayout,0,$false).Height
     $ui.WheelStep=[Math]::Min(3,3*$rowHeight/[Math]::Max(1,$topHeight))
@@ -17616,22 +17635,14 @@ function Paint-Editor {
     for($line=$top;$line -lt $lineCount -and $y -lt 80+$h;$line++){
         $start=$starts[$line];$end=if($line+1 -lt $lineCount){$starts[$line+1]-1}else{$tab.Document.Length}
         $lineText=$tab.Slice($start,$end-$start)
-        $layout=Get-LineLayout $lineText
-        $inline=$null
-        $tableRow=$null;$divider=$false;$renderTable=$false
-        if($formatted){
-            $tableRow=[NotepadTableRow]::Parse($lineText)
-            if($tableRow -and (!$tableView -or $line -gt $tableView.LastLine)){$tableView=Get-TableView $line $tableRow}
-            if($tableRow -and $tableView -and $line -ge $tableView.FirstLine -and $line -le $tableView.LastLine){
-                $divider=$line -eq $tableView.FirstLine+1
-                $inline=$tableRow.Project($tableView.Widths,$tableView.Alignment,$divider)
-                $renderTable=$true
-            }else{$inline=[NotepadInlineLine]::Map($lineText);$tableRow=$null}
-            $layout=Get-InlineLayout $lineText $inline $renderTable
+        if($formatted -and (!$tableView -or $line -gt $tableView.LastLine)){
+            $row=[NotepadTableRow]::Parse($lineText)
+            if($row){$tableView=Get-TableView $line $row}
         }
-        $gateLine=[NotepadGateLine]::new();$gateLine.Line=$line;$gateLine.Start=$start;$gateLine.Length=$end-$start;$gateLine.Top=$y;$gateLine.Height=$graphics.Metrics($layout).Height;$gateLine.Layout=$layout
-        $gateLine.Inline=$inline
-        $gateLine.TableRow=$tableRow;$gateLine.TableDivider=$divider
+        $gateLine=Get-EditorLineGeometry $line $formatted $tableView
+        $gateLine.Top=$y
+        $layout=$gateLine.Layout
+        $inline=$gateLine.Inline
         $gate.Add($gateLine)
         # This line's share of the selection, plus a sliver for its line break when the selection runs past it.
         $from=[Math]::Max($selStart,$start);$to=[Math]::Min($selEnd,$end)
@@ -18599,6 +18610,7 @@ function Edit-InlineText([NotepadTab]$Tab,[string]$Replacement,[int]$Direction){
 }
 
 function Editor-Hit([double]$X,[double]$Y,[bool]$Extend=$false){
+    $ui.VerticalCaretTabId=-1
     $tab=$model.Active();$position=$tab.Focus
     $null=$ui.InlineTyping.Remove($tab.Id)
     if($null -ne $ui.GateLines -and $ui.GateLines.Count){
@@ -18613,6 +18625,7 @@ function Editor-Hit([double]$X,[double]$Y,[bool]$Extend=$false){
 }
 function Key-Input([NotepadWindowEvent]$Event){
     $key=[int]$Event.W;$ctrl=$Event.Ctrl;$shift=$Event.Shift
+    if($key -notin @(33,34,38,40) -and $key -notin @(16,17,18)){$ui.VerticalCaretTabId=-1}
     if($key -eq 27 -and $ui.TabDragId){$ui.TabDragId=0;$ui.Pressed='';$window.CloseTabPreview();$window.Capture($false);Invalidate;return}
     if($ctrl -and $key -eq 9 -and !$ui.Modal -and !$ui.Settings){
         for($activeIndex=0;$activeIndex -lt $state.Tabs.Count;$activeIndex++){
@@ -18707,22 +18720,40 @@ function Key-Input([NotepadWindowEvent]$Event){
         39{if($ctrl -or (!$shift -and $tab.Anchor -ne $tab.Focus) -or !(Move-InlineCaret $tab $false $shift)){$model.Move('right',$shift,$ctrl)}}
         36{$model.Move('home',$shift,$ctrl)};35{$model.Move('end',$shift,$ctrl)}
         {$_ -in @(38,40,33,34)}{
-            # Up and Down move a wrapped row within the line, then into the neighbouring line; Page Up and Down move
-            # the caret and the gate by the gate's height in lines. Each lays out only the lines it touches.
-            $tab=$model.Active();Update-LineStarts $tab;$starts=$ui.LineStarts
-            $line=Get-LineIndex $tab.Focus;$layout=Get-LineLayout (Get-LineText $line)
-            $caret=$graphics.Caret($layout,[uint32]($tab.Focus-$starts[$line]),$false);$position=$tab.Focus
-            if($key -in @(33,34)){
-                $step=[Math]::Max(1,$(if($null -ne $ui.GateLines){$ui.GateLines.Count}else{1})-1);if($key -eq 33){$step=-$step}
-                $target=[Math]::Clamp($line+$step,0,$starts.Length-1);$tab.ScrollY=[Math]::Clamp($tab.ScrollY+$step,0,$starts.Length-1)
-                $hit=$graphics.HitText((Get-LineLayout (Get-LineText $target)),$caret.X,1);$position=$starts[$target]+$hit.Position
-            }else{
-                $rowY=$caret.Y+$caret.Height/2+$(if($key -eq 38){-$caret.Height}else{$caret.Height})
-                if($rowY -ge 0 -and $rowY -lt $graphics.Metrics($layout).Height){$hit=$graphics.HitText($layout,$caret.X,$rowY);$position=$starts[$line]+$hit.Position}
-                elseif($key -eq 38 -and $line -gt 0){$above=Get-LineLayout (Get-LineText ($line-1));$hit=$graphics.HitText($above,$caret.X,($graphics.Metrics($above).Height-1));$position=$starts[$line-1]+$hit.Position}
-                elseif($key -eq 40 -and $line+1 -lt $starts.Length){$hit=$graphics.HitText((Get-LineLayout (Get-LineText ($line+1))),$caret.X,1);$position=$starts[$line+1]+$hit.Position}
+            Update-LineStarts $tab
+            $formatted=$tab.Markdown -and $ui.MarkdownFormattedTabs.Contains($tab.Id)
+            $line=Get-LineIndex $tab.Focus
+            $geometry=Get-EditorLineGeometry $line $formatted
+            $offset=$tab.Focus-$geometry.Start
+            if($geometry.Inline){$offset=$geometry.Inline.VisibleAtSource[$offset]}
+            $caret=$graphics.Caret($geometry.Layout,[uint32]$offset,$false)
+            if($ui.VerticalCaretTabId -ne $tab.Id -or $ui.VerticalCaretRevision -ne $tab.Revision -or $ui.VerticalCaretPosition -ne $tab.Focus){
+                $ui.VerticalCaretX=$caret.X
             }
+            $page=$key -in @(33,34)
+            $distance=[double]$caret.Height
+            if($page){$distance=[Math]::Max($distance,$ui.EditorRect[3]-28)}
+            $up=$key -in @(33,38)
+            $y=$caret.Y+$caret.Height/2
+            if($up){$y-=$distance}else{$y+=$distance}
+            while($y -lt 0 -and $line -gt 0){
+                $line--
+                $geometry=Get-EditorLineGeometry $line $formatted
+                $y+=$geometry.Height
+            }
+            while($y -ge $geometry.Height -and $line+1 -lt $ui.LineStarts.Length){
+                $y-=$geometry.Height
+                $line++
+                $geometry=Get-EditorLineGeometry $line $formatted
+            }
+            $hit=$graphics.HitText($geometry.Layout,$ui.VerticalCaretX,[Math]::Clamp($y,0.0,[Math]::Max(0.0,$geometry.Height-0.5)))
+            $offset=[Math]::Clamp($hit.Position,0,$geometry.Length)
+            if($geometry.Inline){$offset=$geometry.Inline.SourceAtVisible[[Math]::Clamp($hit.Position,0,$geometry.Inline.Text.Length)]}
+            $position=$geometry.Start+$offset
             $model.Select($(if($shift){$tab.Anchor}else{$position}),$position)
+            $ui.VerticalCaretTabId=$tab.Id
+            $ui.VerticalCaretRevision=$tab.Revision
+            $ui.VerticalCaretPosition=$position
         }
     }
     # Only a key that edits or moves the caret brings the caret into view; Shift, Ctrl, Alt and the like only repaint.
